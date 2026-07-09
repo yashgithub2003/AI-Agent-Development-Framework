@@ -1,2 +1,4 @@
 .env
 .venv
+ myadk/__pycache__
+ sessions.db

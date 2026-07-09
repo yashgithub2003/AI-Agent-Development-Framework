@@ -1,3 +1,4 @@
+import json
 from .executor import ToolExecutor
 
 
@@ -5,72 +6,135 @@ class Runner:
 
     def __init__(self, agent, session_service):
         self.agent = agent
-        self.executor = ToolExecutor(agent.tools)
         self.session_service = session_service
 
-    def run(self, message, session_id=None):
+        self.executor = (
+            ToolExecutor(agent.tools)
+            if getattr(agent, "tools", None)
+            else None
+        )
 
-        # Get or create session
-        session = self.session_service.get_session(session_id)
+    def run(
+        self,
+        user_message,
+        user_id=None,
+        session_id=None
+    ):
+        if user_id and session_id:
+            session = self.session_service.get_session(
+                user_id=user_id,
+                session_id=session_id
+            )
+            if session is None:
+                raise Exception("Session not found")
 
-        # Store user message
-        session.add_message({
-            "role": "user",
-            "content": message
-        })
+            session.add_message(
+                "user",
+                user_message
+            )
 
         while True:
 
-            # Build messages
+            instruction = self.agent.instruction.format(
+                **session.state
+            )
+
             messages = [
                 {
                     "role": "system",
-                    "content": self.agent.instruction
+                    "content": instruction
                 }
             ]
 
-            messages.extend(session.get_messages())
+            messages.extend(session.history[-1])
 
-            # Call model
-            response = self.agent.model.chat(
-                messages=messages,
-                tools=self.agent.tool_schemas if self.agent.tools else None
+            tools = (
+                self.agent.tool_schemas
+                if getattr(self.agent, "tools", None)
+                else None
             )
 
-            # -------------------------
+            # Groq JSON mode cannot be used with tools
+            json_mode = (
+                getattr(self.agent, "output_json", False)
+                and not tools
+            )
+
+            response = self.agent.model.chat(
+                messages=messages,
+                tools=tools,
+                json_mode=json_mode
+            )
+
+            # ---------------------------------
+            # Tool calls
+            # ---------------------------------
+            if getattr(response, "tool_calls", None):
+                if session:
+                    session.history.append(
+                        {
+                            "role": "assistant",
+                            "content": response.content or "",
+                            "tool_calls": [
+                                tool_call.model_dump()
+                                for tool_call in response.tool_calls
+                            ]
+                        }
+                    )
+
+                for tool_call in response.tool_calls:
+
+                    result = self.executor.execute(
+                        tool_call
+                    )
+                    if session:
+                        session.history.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call.id,
+                                "name": tool_call.function.name,
+                                "content": str(result)
+                            }
+                        )
+
+                        self.session_service.save_session(
+                            session
+                        )
+
+                continue
+
+            # ---------------------------------
             # Normal response
-            # -------------------------
-            if not getattr(response, "tool_calls", None):
+            # ---------------------------------
 
-                session.add_message({
-                    "role": "assistant",
-                    "content": response.content
-                })
+            content = response.content or ""
+            if session:
+                session.add_message(
+                    "assistant",
+                    content
+                )
 
-                return response.content
+                session.update_state(
+                    "last_question",
+                    user_message
+                )
 
-            # -------------------------
-            # Store assistant tool request
-            # -------------------------
-            session.add_message({
-                "role": "assistant",
-                "content": response.content or "",
-                "tool_calls": [
-                    tool_call.model_dump()
-                    for tool_call in response.tool_calls
-                ]
-            })
+                # Automatically merge JSON responses
+                if json_mode:
+                    try:
+                        data = json.loads(content)
 
-            # -------------------------
-            # Execute every tool
-            # -------------------------
-            for tool_call in response.tool_calls:
+                        if isinstance(data, dict):
+                            session.state.update(data)
 
-                result = self.executor.execute(tool_call)
+                    except json.JSONDecodeError:
+                        print(
+                            "Warning: Expected JSON "
+                            "but received invalid JSON."
+                        )
 
-                session.add_message({
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "name": tool_call.function.name,
-                    "content": str(result)
-                })
+                self.session_service.save_session(
+                    session
+                )
+
+            return content
