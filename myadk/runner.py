@@ -1,10 +1,34 @@
+import asyncio
 import json
+from abc import ABC, abstractmethod
 from .executor import ToolExecutor
 
 
-class Runner:
+# =====================================================
+# Runnable Interface
+# =====================================================
 
-    def __init__(self, agent, session_service):
+class Runnable(ABC):
+
+    @abstractmethod
+    async def run(
+        self,
+        user_message,
+        user_id=None,
+        session_id=None
+    ):
+        pass
+
+
+
+
+class Runner(Runnable):
+
+    def __init__(
+        self,
+        agent,
+        session_service=None
+    ):
         self.agent = agent
         self.session_service = session_service
 
@@ -14,51 +38,108 @@ class Runner:
             else None
         )
 
-    def run(
+    async def run(
         self,
         user_message,
         user_id=None,
         session_id=None
     ):
+        return await asyncio.to_thread(
+            self._run_sync,
+            user_message,
+            user_id,
+            session_id
+        )
+
+    def _run_sync(
+        self,
+        user_message,
+        user_id=None,
+        session_id=None
+    ):
+
+        session = None
+
         if user_id and session_id:
+
             session = self.session_service.get_session(
                 user_id=user_id,
                 session_id=session_id
             )
+
             if session is None:
-                raise Exception("Session not found")
+                raise Exception(
+                    "Session not found"
+                )
 
-            session.add_message(
-                "user",
-                user_message
-            )
+        # ---------------------------------
+        # Build instruction
+        # ---------------------------------
 
-        while True:
-
+        if session:
             instruction = self.agent.instruction.format(
                 **session.state
             )
+        else:
+            instruction = self.agent.instruction
 
-            messages = [
-                {
-                    "role": "system",
-                    "content": instruction
-                }
-            ]
-
-            messages.extend(session.history[-1])
-
-            tools = (
-                self.agent.tool_schemas
-                if getattr(self.agent, "tools", None)
-                else None
+        if not isinstance(user_message, str):
+            user_message = json.dumps(
+                user_message,
+                indent=2
             )
 
-            # Groq JSON mode cannot be used with tools
-            json_mode = (
-                getattr(self.agent, "output_json", False)
-                and not tools
+        tools = (
+            self.agent.tool_schemas
+            if getattr(
+                self.agent,
+                "tools",
+                None
             )
+            else None
+        )
+
+        json_mode = (
+            getattr(
+                self.agent,
+                "output_json",
+                False
+            )
+            and not tools
+        )
+
+        # ---------------------------------
+        # Conversation Messages
+        # ---------------------------------
+
+        messages = [
+            {
+                "role": "system",
+                "content": instruction
+            }
+        ]
+
+        if session and getattr(
+            session,
+            "history",
+            None
+        ):
+            messages.extend(
+                session.history
+            )
+
+        messages.append(
+            {
+                "role": "user",
+                "content": user_message
+            }
+        )
+
+        # ---------------------------------
+        # Main Agent Loop
+        # ---------------------------------
+
+        while True:
 
             response = self.agent.model.chat(
                 messages=messages,
@@ -67,19 +148,33 @@ class Runner:
             )
 
             # ---------------------------------
-            # Tool calls
+            # Tool Calls
             # ---------------------------------
-            if getattr(response, "tool_calls", None):
+
+            if getattr(
+                response,
+                "tool_calls",
+                None
+            ):
+
+                assistant_message = {
+                    "role": "assistant",
+                    "content":
+                        response.content or "",
+                    "tool_calls": [
+                        tool_call.model_dump()
+                        for tool_call in
+                        response.tool_calls
+                    ]
+                }
+
+                messages.append(
+                    assistant_message
+                )
+
                 if session:
                     session.history.append(
-                        {
-                            "role": "assistant",
-                            "content": response.content or "",
-                            "tool_calls": [
-                                tool_call.model_dump()
-                                for tool_call in response.tool_calls
-                            ]
-                        }
+                        assistant_message
                     )
 
                 for tool_call in response.tool_calls:
@@ -87,31 +182,49 @@ class Runner:
                     result = self.executor.execute(
                         tool_call
                     )
+
+                    tool_message = {
+                        "role": "tool",
+                        "tool_call_id":
+                            tool_call.id,
+                        "content":
+                            str(result)
+                    }
+
+                    messages.append(
+                        tool_message
+                    )
+
                     if session:
                         session.history.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tool_call.id,
-                                "name": tool_call.function.name,
-                                "content": str(result)
-                            }
-                        )
-
-                        self.session_service.save_session(
-                            session
+                            tool_message
                         )
 
                 continue
 
             # ---------------------------------
-            # Normal response
+            # Final Response
             # ---------------------------------
 
             content = response.content or ""
+
+            parsed_json = None
+
+            if json_mode:
+                try:
+                    parsed_json = json.loads(
+                        content
+                    )
+                except json.JSONDecodeError:
+                    pass
+
             if session:
-                session.add_message(
-                    "assistant",
-                    content
+
+                session.history.append(
+                    {
+                        "role": "assistant",
+                        "content": content
+                    }
                 )
 
                 session.update_state(
@@ -119,22 +232,27 @@ class Runner:
                     user_message
                 )
 
-                # Automatically merge JSON responses
-                if json_mode:
-                    try:
-                        data = json.loads(content)
-
-                        if isinstance(data, dict):
-                            session.state.update(data)
-
-                    except json.JSONDecodeError:
-                        print(
-                            "Warning: Expected JSON "
-                            "but received invalid JSON."
+                if (
+                    parsed_json and
+                    isinstance(
+                        parsed_json,
+                        dict
+                    )
+                ):
+                    for key, value in (
+                        parsed_json.items()
+                    ):
+                        session.update_state(
+                            key,
+                            value
                         )
 
                 self.session_service.save_session(
                     session
                 )
 
-            return content
+            return (
+                parsed_json
+                if parsed_json is not None
+                else content
+            )

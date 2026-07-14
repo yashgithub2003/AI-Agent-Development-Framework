@@ -1,107 +1,14 @@
-# import uuid
-# from datetime import datetime
-
-
-# class InMemorySession:
-
-#     def __init__(
-#         self,
-#         session_id=None,
-#         state=None
-#     ):
-
-#         self.session_id = session_id or str(uuid.uuid4())
-
-#         # Conversation history
-#         self.messages = []
-
-#         # Shared variables
-#         self.state = state or {}
-
-#         # Metadata
-#         self.created_at = datetime.now()
-#         self.updated_at = datetime.now()
-
-#     def add_message(self, message):
-
-#         self.messages.append(message)
-
-#         self.updated_at = datetime.now()
-
-#     def get_messages(self):
-
-#         return self.messages
-
-#     def clear(self):
-
-#         self.messages.clear()
-
-#     def set_state(self, key, value):
-
-#         self.state[key] = value
-
-#     def get_state(self, key):
-
-#         return self.state.get(key)
-
-#     def __repr__(self):
-
-#         return f"InMemorySession(id={self.session_id})"
-
-# class InMemorySessionService:
-
-#     def __init__(self):
-
-#         self.sessions = {}
-
-#     def create_session(
-#         self,
-#         session_id=None,
-#         state=None
-#     ):
-
-#         session = InMemorySession(
-#             session_id=session_id,
-#             state=state
-#         )
-
-#         self.sessions[session.session_id] = session
-
-#         return session
-
-#     def get_session(
-#         self,
-#         session_id
-#     ):
-
-#         if session_id not in self.sessions:
-
-#             return self.create_session(
-#                 session_id=session_id
-#             )
-
-#         return self.sessions[session_id]
-
-#     def delete_session(
-#         self,
-#         session_id
-#     ):
-
-#         self.sessions.pop(session_id, None)
-
-#     def list_sessions(self):
-#         return list(self.sessions.values())
-
-
-
-
-
-
 from dataclasses import dataclass, field
-import uuid
 from abc import ABC, abstractmethod
+import threading
 import sqlite3
+import uuid
 import json
+
+
+# ==========================================================
+# Session
+# ==========================================================
 
 @dataclass
 class Session:
@@ -110,7 +17,14 @@ class Session:
     state: dict = field(default_factory=dict)
     history: list = field(default_factory=list)
 
-    def add_message(self, role: str, content: str):
+    # Only stores keys modified during current execution
+    dirty_state: dict = field(default_factory=dict)
+
+    def add_message(
+        self,
+        role: str,
+        content: str
+    ):
         self.history.append(
             {
                 "role": role,
@@ -118,12 +32,35 @@ class Session:
             }
         )
 
-    def update_state(self, key, value):
+    def update_state(
+        self,
+        key,
+        value
+    ):
         self.state[key] = value
+        self.dirty_state[key] = value
+
+    def merge(self, other):
+
+        # Merge only modified keys
+        self.state.update(
+            other.dirty_state
+        )
+
+        # Merge history without duplicates
+        for message in other.history:
+            if message not in self.history:
+                self.history.append(message)
+
+        return self
+
+    def clear_dirty(self):
+        self.dirty_state.clear()
 
 
-
-
+# ==========================================================
+# Storage Interface
+# ==========================================================
 
 class SessionStorage(ABC):
 
@@ -132,44 +69,92 @@ class SessionStorage(ABC):
         pass
 
     @abstractmethod
-    def load(self, user_id, session_id):
+    def load(
+        self,
+        user_id,
+        session_id
+    ):
         pass
 
     @abstractmethod
-    def delete(self, user_id, session_id):
+    def delete(
+        self,
+        user_id,
+        session_id
+    ):
         pass
 
+
+# ==========================================================
+# In Memory Storage
+# ==========================================================
 
 class InMemoryStorage(SessionStorage):
 
     def __init__(self):
         self.sessions = {}
+        self.lock = threading.Lock()
 
     def save(self, session):
-        key = (session.user_id, session.session_id)
-        self.sessions[key] = session
 
-    def load(self, user_id, session_id):
+        key = (
+            session.user_id,
+            session.session_id
+        )
+
+        with self.lock:
+
+            existing = self.sessions.get(key)
+
+            if existing:
+                existing.merge(session)
+            else:
+                self.sessions[key] = session
+
+            session.clear_dirty()
+
+    def load(
+        self,
+        user_id,
+        session_id
+    ):
         return self.sessions.get(
             (user_id, session_id)
         )
 
-    def delete(self, user_id, session_id):
-        self.sessions.pop(
-            (user_id, session_id),
-            None
-        )
+    def delete(
+        self,
+        user_id,
+        session_id
+    ):
+        with self.lock:
+            self.sessions.pop(
+                (user_id, session_id),
+                None
+            )
 
 
-
-
+# ==========================================================
+# SQLite Storage
+# ==========================================================
 
 class SQLiteStorage(SessionStorage):
 
-    def __init__(self, db_name="sessions.db"):
-        self.conn = sqlite3.connect(db_name)
+    def __init__(
+        self,
+        db_name="sessions.db"
+    ):
 
-        self.conn.execute("""
+        self.db_name = db_name
+
+        self.lock = threading.Lock()
+
+        conn = sqlite3.connect(
+            self.db_name,
+            check_same_thread=False
+        )
+
+        conn.execute("""
         CREATE TABLE IF NOT EXISTS sessions (
             user_id TEXT,
             session_id TEXT,
@@ -179,66 +164,127 @@ class SQLiteStorage(SessionStorage):
         )
         """)
 
-        self.conn.commit()
+        conn.commit()
+        conn.close()
+
+    def _get_connection(self):
+
+        return sqlite3.connect(
+            self.db_name,
+            check_same_thread=False
+        )
 
     def save(self, session):
 
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO sessions
-            (user_id, session_id, state, history)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
+        with self.lock:
+
+            existing = self.load(
                 session.user_id,
-                session.session_id,
-                json.dumps(session.state),
-                json.dumps(session.history)
+                session.session_id
             )
-        )
 
-        self.conn.commit()
+            if existing:
+                existing.merge(session)
+                session = existing
 
-    def load(self, user_id, session_id):
+            conn = self._get_connection()
 
-        cursor = self.conn.execute(
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO sessions
+                (
+                    user_id,
+                    session_id,
+                    state,
+                    history
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    session.user_id,
+                    session.session_id,
+                    json.dumps(session.state),
+                    json.dumps(session.history)
+                )
+            )
+
+            conn.commit()
+            conn.close()
+
+            session.clear_dirty()
+
+    def load(
+        self,
+        user_id,
+        session_id
+    ):
+
+        conn = self._get_connection()
+
+        cursor = conn.execute(
             """
             SELECT state, history
             FROM sessions
-            WHERE user_id=? AND session_id=?
+            WHERE user_id=?
+            AND session_id=?
             """,
-            (user_id, session_id)
+            (
+                user_id,
+                session_id
+            )
         )
 
         row = cursor.fetchone()
+
+        conn.close()
 
         if row is None:
             return None
 
         return Session(
-            user_id=user_id,
             session_id=session_id,
+            user_id=user_id,
             state=json.loads(row[0]),
-            history=json.loads(row[1])
+            history=json.loads(row[1]),
+            dirty_state={}
         )
 
-    def delete(self, user_id, session_id):
+    def delete(
+        self,
+        user_id,
+        session_id
+    ):
 
-        self.conn.execute(
-            """
-            DELETE FROM sessions
-            WHERE user_id=? AND session_id=?
-            """,
-            (user_id, session_id)
-        )
+        with self.lock:
 
-        self.conn.commit()
+            conn = self._get_connection()
+
+            conn.execute(
+                """
+                DELETE FROM sessions
+                WHERE user_id=?
+                AND session_id=?
+                """,
+                (
+                    user_id,
+                    session_id
+                )
+            )
+
+            conn.commit()
+            conn.close()
 
 
+# ==========================================================
+# Session Service
+# ==========================================================
 
 class SessionService:
 
-    def __init__(self, storage):
+    def __init__(
+        self,
+        storage
+    ):
         self.storage = storage
 
     def create_session(
@@ -247,10 +293,16 @@ class SessionService:
         initial_state=None
     ):
 
+        initial_state = (
+            initial_state or {}
+        )
+
         session = Session(
             session_id=str(uuid.uuid4()),
             user_id=user_id,
-            state=initial_state or {}
+            state=initial_state.copy(),
+            dirty_state=initial_state.copy(),
+            history=[]
         )
 
         self.storage.save(session)
@@ -262,12 +314,17 @@ class SessionService:
         user_id,
         session_id
     ):
+
         return self.storage.load(
             user_id,
             session_id
         )
 
-    def save_session(self, session):
+    def save_session(
+        self,
+        session
+    ):
+
         self.storage.save(session)
 
     def delete_session(
@@ -275,6 +332,7 @@ class SessionService:
         user_id,
         session_id
     ):
+
         self.storage.delete(
             user_id,
             session_id
